@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Equipment Booking System</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+        // Firebase modules
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInWithCustomToken, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, getDocs, onSnapshot, query, where, Timestamp, doc, deleteDoc, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables provided by the Canvas environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db, auth;
+        let userId;
+
+        // Current date for calendar navigation
+        let currentCalendarDate = new Date();
+        let selectedEquipment = null;
+
+        // Message box UI element
+        const messageBox = document.createElement('div');
+        messageBox.id = 'message-box';
+        messageBox.className = 'fixed bottom-4 right-4 bg-gray-800 text-white px-4 py-3 rounded-lg shadow-xl transition-transform transform translate-y-full opacity-0 duration-300 z-50';
+        document.body.appendChild(messageBox);
+
+        /**
+         * Displays a message in the message box.
+         * @param {string} message The message to display.
+         * @param {number} duration The duration in milliseconds to show the message.
+         */
+        const showMessage = (message, duration = 3000) => {
+            messageBox.textContent = message;
+            messageBox.classList.remove('translate-y-full', 'opacity-0');
+            messageBox.classList.add('translate-y-0', 'opacity-100');
+            setTimeout(() => {
+                messageBox.classList.remove('translate-y-0', 'opacity-100');
+                messageBox.classList.add('translate-y-full', 'opacity-0');
+            }, duration);
+        };
+
+        /**
+         * Initializes Firebase and handles authentication.
+         */
+        const initFirebase = async () => {
+            if (!firebaseConfig) {
+                console.error("Firebase config is not available. The application will run without persistence.");
+                return;
+            }
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+                userId = auth.currentUser?.uid || crypto.randomUUID();
+                document.getElementById('user-id').textContent = `User ID: ${userId}`;
+                console.log("Firebase authentication successful. User ID:", userId);
+
+                // Start listening for real-time updates after auth
+                listenForBookings();
+            } catch (error) {
+                console.error("Firebase authentication failed:", error);
+                showMessage("Authentication failed. Data will not be saved.", 5000);
+            }
+        };
+
+        // Equipment and user lists as per the user's request
+        const equipmentList = [
+            'NTi 1 XL2', 'NTi 2 XL2', 'NTi 4 XL2', 'NTi 5 XL2',
+            'NTi 6 XL2', 'NTi 7 XL3', 'NTi 8 XL3', 'NTi 9 XL3'
+        ];
+        
+        const userList = [
+            'Andrew Gibson', 'Ben Reed', 'David Fryer', 'Iman Ahangaran',
+            'Jason Fletcher', 'Matt Jones', 'Michael Gorman', 'Neil Turnbull', 'Richard Reeve', 'Tom Chaffer',
+            'Calibration / Out of Service'
+        ];
+
+        // Map users to specific Tailwind color classes
+        const userColors = {
+            'Andrew Gibson': 'bg-red-400',
+            'Ben Reed': 'bg-blue-400',
+            'David Fryer': 'bg-green-400',
+            'Iman Ahangaran': 'bg-yellow-400',
+            'Jason Fletcher': 'bg-purple-400',
+            'Matt Jones': 'bg-lime-500',
+            'Michael Gorman': 'bg-indigo-400',
+            'Neil Turnbull': 'bg-teal-400',
+            'Richard Reeve': 'bg-orange-400',
+            'Tom Chaffer': 'bg-cyan-400',
+            'Calibration / Out of Service': 'bg-gray-500'
+        };
+
+        let bookings = [];
+        let locations = ['Wakefield', 'Sheffield'];
+        let locationAndUserOptions = [...userList, ...locations];
+
+        /**
+         * Renders the user selection dropdown at the top.
+         */
+        const renderUserList = () => {
+            const selectElement = document.getElementById('user-select');
+            // Clear existing options
+            selectElement.innerHTML = '';
+            
+            // Add a default prompt option
+            const defaultOption = document.createElement('option');
+            defaultOption.value = '';
+            defaultOption.textContent = '-- Select user --';
+            selectElement.appendChild(defaultOption);
+
+            // Add user options
+            userList.forEach(user => {
+                const option = document.createElement('option');
+                option.value = user;
+                option.textContent = user;
+                selectElement.appendChild(option);
+            });
+        };
+
+        /**
+         * Renders the color legend for users.
+         */
+        const renderUserLegend = () => {
+            const legendContainer = document.getElementById('user-legend');
+            legendContainer.innerHTML = userList.map(user => `
+                <div class="flex items-center space-x-2">
+                    <span class="w-4 h-4 rounded-full ${userColors[user]}"></span>
+                    <span class="text-sm text-gray-700">${user}</span>
+                </div>
+            `).join('');
+        };
+
+        /**
+         * Helper function to get the last booked info for a specific equipment.
+         * @param {string} equipment The equipment name.
+         * @returns {object|null} The last booking info or null if no bookings exist.
+         */
+        const getLastBookingInfo = (equipment) => {
+            const equipmentBookings = bookings.filter(b => b.equipment === equipment);
+            if (equipmentBookings.length === 0) return null;
+            
+            // Sort bookings by timestamp to find the latest one
+            equipmentBookings.sort((a, b) => b.bookedAt.toMillis() - a.bookedAt.toMillis());
+            
+            const lastBooking = equipmentBookings[0];
+            
+            // Determine the "last location" based on the new rule
+            let lastLocationText = lastBooking.userName;
+            if (lastBooking.location && locations.includes(lastBooking.location)) {
+                lastLocationText = lastBooking.location;
+            }
+
+            return {
+                lastUser: lastBooking.userName,
+                lastLocation: lastLocationText
+            };
+        };
+        
+        /**
+         * Checks if the equipment is booked for the current day.
+         * @param {string} equipment The equipment name.
+         * @returns {boolean} True if booked, false otherwise.
+         */
+        const isBookedToday = (equipment) => {
+            const today = new Date().toISOString().split('T')[0];
+            return bookings.some(b => b.equipment === equipment && b.date === today);
+        };
+
+        /**
+         * Renders the list of available equipment.
+         */
+        const renderEquipmentList = () => {
+            const container = document.getElementById('equipment-list');
+            container.innerHTML = equipmentList.map(eq => {
+                const lastBooking = getLastBookingInfo(eq);
+                
+                let lastUserInfo = 'Not booked recently';
+                let lastLocationInfo = 'Not set';
+
+                if (lastBooking) {
+                    lastUserInfo = `<span class="font-semibold">${lastBooking.lastUser}</span>`;
+                    lastLocationInfo = `<span class="font-semibold">${lastBooking.lastLocation}</span>`;
+                }
+
+                // Check if the current equipment is the selected one to show the dropdown
+                const isSelected = selectedEquipment === eq;
+                const isCurrentlyBooked = isBookedToday(eq);
+
+                // --- Color logic based on user request ---
+                // Booked equipment is red.
+                // Available equipment is green.
+                // Selected equipment overrides the other colors with blue.
+                let bgColorClass;
+                let hoverBgColorClass;
+                let textColorClass = 'text-white';
+
+                if (isSelected) {
+                    bgColorClass = 'bg-indigo-600';
+                    hoverBgColorClass = 'hover:bg-indigo-700';
+                } else if (isCurrentlyBooked) {
+                    bgColorClass = 'bg-red-500';
+                    hoverBgColorClass = 'hover:bg-red-600';
+                } else {
+                    bgColorClass = 'bg-green-500';
+                    hoverBgColorClass = 'hover:bg-green-600';
+                }
+
+                const dropdownHtml = isSelected ? `
+                    <div class="mt-2">
+                        <select class="w-full px-3 py-2 text-base border-gray-300 rounded-md shadow-sm text-gray-800" id="location-dropdown" onchange="handleManualUpdate(event, '${eq}')">
+                            <option value="">-- Manual Update --</option>
+                            ${locationAndUserOptions.map(option => `<option value="${option}">${option}</option>`).join('')}
+                        </select>
+                    </div>
+                ` : '';
+
+                return `
+                    <div class="equipment-item">
+                        <button
+                            class="equipment-button w-full text-left px-4 py-2 my-1 rounded-md transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 ${bgColorClass} ${hoverBgColorClass} ${textColorClass}"
+                            data-equipment="${eq}"
+                        >
+                            <span class="font-bold">${eq}</span>
+                            <p class="text-xs ${textColorClass} mt-1">Last booked by: ${lastUserInfo}</p>
+                            <p class="text-xs ${textColorClass} mt-1">Last location: ${lastLocationInfo}</p>
+                        </button>
+                        ${dropdownHtml}
+                    </div>
+                `;
+            }).join('');
+            attachEquipmentListeners();
+        };
+
+        /**
+         * Attaches event listeners to the equipment buttons.
+         */
+        const attachEquipmentListeners = () => {
+            document.querySelectorAll('.equipment-button').forEach(button => {
+                button.addEventListener('click', () => {
+                    selectedEquipment = button.dataset.equipment;
+                    renderEquipmentList(); // Re-render to show the dropdown on the selected item
+                    renderCalendar(currentCalendarDate); // Also re-render the calendar to highlight bookings for this equipment
+                });
+            });
+        };
+
+        /**
+         * Handles the manual update dropdown.
+         * @param {Event} event The change event.
+         * @param {string} equipment The equipment name.
+         */
+        window.handleManualUpdate = async (event, equipment) => {
+            const selectedValue = event.target.value;
+            const selectedUser = document.getElementById('user-select').value;
+            const isUser = userList.includes(selectedValue);
+            const isLocation = locations.includes(selectedValue);
+
+            if (!selectedValue) {
+                return;
+            }
+            
+            if (!selectedUser) {
+                showMessage("Please select a user from the dropdown at the top.", 3000);
+                return;
+            }
+
+            const lastBooking = getLastBookingInfo(equipment);
+            
+            // This manual update creates a new booking entry for the current day.
+            const isoDate = new Date().toISOString().split('T')[0];
+            const bookingData = {
+                equipment: equipment,
+                date: isoDate,
+                userName: lastBooking?.lastUser || 'Not set',
+                location: lastBooking?.lastLocation || 'Not set',
+                bookedAt: Timestamp.now()
+            };
+
+            // Update the bookingData based on the dropdown selection
+            if (isUser) {
+                bookingData.userName = selectedValue;
+                bookingData.location = selectedValue; // Also update the location to the user's name
+            } else if (isLocation) {
+                bookingData.location = selectedValue;
+            }
+
+            if (!db) {
+                console.error("Database not initialized. Cannot save booking.");
+                showMessage("Database not initialized. Cannot save booking.", 5000);
+                return;
+            }
+
+            try {
+                // Check if a booking already exists for the current day and equipment
+                const q = query(collection(db, `artifacts/${appId}/public/data/bookings`), where("equipment", "==", equipment), where("date", "==", isoDate));
+                const querySnapshot = await getDocs(q);
+                
+                if (!querySnapshot.empty) {
+                    // If a booking exists, update it instead of creating a new one
+                    const docId = querySnapshot.docs[0].id;
+                    const docRef = doc(db, `artifacts/${appId}/public/data/bookings`, docId);
+                    await updateDoc(docRef, bookingData);
+                    showMessage(`Updated booking for ${equipment} for today!`);
+                } else {
+                    // No booking exists for today, create a new one
+                    await addDoc(collection(db, `artifacts/${appId}/public/data/bookings`), bookingData);
+                    showMessage(`Manual update for ${equipment} saved!`);
+                }
+            } catch (e) {
+                console.error("Error updating document: ", e);
+                showMessage("Error: Could not save manual update.", 5000);
+            }
+        };
+
+
+        /**
+         * Renders the calendar for a given month.
+         * @param {Date} date The date to base the calendar on.
+         */
+        const renderCalendar = (date) => {
+            const monthYearHeader = document.getElementById('current-month-year');
+            const dayNamesContainer = document.getElementById('day-names');
+            const daysContainer = document.getElementById('days');
+
+            const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+            const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+            const firstDayOfMonth = new Date(date.getFullYear(), date.getMonth(), 1);
+            const lastDayOfMonth = new Date(date.getFullYear(), date.getMonth() + 1, 0);
+
+            monthYearHeader.textContent = `${monthNames[date.getMonth()]}, ${date.getFullYear()}`;
+            dayNamesContainer.innerHTML = dayNames.map(day => `<div class="font-semibold text-center text-gray-600">${day}</div>`).join('');
+            daysContainer.innerHTML = '';
+
+            // Add leading empty days
+            const startDayIndex = firstDayOfMonth.getDay();
+            for (let i = 0; i < startDayIndex; i++) {
+                daysContainer.innerHTML += '<div></div>';
+            }
+
+            // Add calendar days
+            for (let day = 1; day <= lastDayOfMonth.getDate(); day++) {
+                const dayDate = new Date(date.getFullYear(), date.getMonth(), day);
+                const isoDate = dayDate.toISOString().split('T')[0];
+                const dayBookings = bookings.filter(b => b.equipment === selectedEquipment && b.date === isoDate);
+                const isBooked = dayBookings.length > 0;
+                
+                let bookingInfo = '';
+                let dayBgColorClass = 'bg-white';
+                let dayBorderColorClass = 'border-gray-200';
+                
+                if (isBooked) {
+                    const bookingUser = dayBookings[0].userName;
+                    dayBgColorClass = bookingUser ? (userColors[bookingUser] + ' text-white') : 'bg-gray-300';
+                    dayBorderColorClass = 'border-transparent';
+                    bookingInfo = `
+                        <div class="mt-1 space-y-1">
+                            <div class="text-xs font-bold px-2 py-1 rounded-full text-center">${bookingUser || dayBookings[0].location}</div>
+                        </div>
+                    `;
+                }
+
+                daysContainer.innerHTML += `
+                    <div
+                        class="calendar-day p-2 h-28 border ${dayBorderColorClass} rounded-lg flex flex-col items-center justify-start cursor-pointer transition-colors duration-200 hover:opacity-80 ${dayBgColorClass}"
+                        data-date="${isoDate}"
+                        data-booked="${isBooked}"
+                        onclick="handleCalendarClick('${isoDate}')"
+                    >
+                        <span class="font-bold text-lg">${day}</span>
+                        ${bookingInfo}
+                    </div>
+                `;
+            }
+        };
+
+        /**
+         * Renders the summary calendar as a grid.
+         * Shows the availability of each equipment item for each day.
+         * @param {Date} date The date to base the calendar on.
+         */
+        const renderSummaryGrid = (date) => {
+            const summaryGridContainer = document.getElementById('summary-grid');
+            summaryGridContainer.innerHTML = ''; // Clear previous content
+
+            const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            const firstDayOfMonth = new Date(date.getFullYear(), date.getMonth(), 1);
+            const lastDayOfMonth = new Date(date.getFullYear(), date.getMonth() + 1, 0);
+            const numDays = lastDayOfMonth.getDate();
+
+            // Set up the grid columns dynamically for the dates
+            summaryGridContainer.style.gridTemplateColumns = `minmax(120px, 1fr) repeat(${numDays}, 36px)`;
+
+            // 1. Create header row with blank first cell and dates
+            let headerHtml = `<div class="p-2 font-semibold text-sm text-gray-700"></div>`; // Blank cell
+            for (let day = 1; day <= numDays; day++) {
+                const dayOfWeek = dayNames[new Date(date.getFullYear(), date.getMonth(), day).getDay()];
+                headerHtml += `
+                    <div class="flex flex-col items-center justify-center p-1 font-semibold text-sm text-gray-700">
+                        <span class="text-xs">${dayOfWeek}</span>
+                        <span>${day}</span>
+                    </div>
+                `;
+            }
+            summaryGridContainer.innerHTML += headerHtml;
+
+            // 2. Create rows for each equipment item
+            equipmentList.forEach(eq => {
+                let rowHtml = `
+                    <div class="p-2 font-semibold text-gray-700 text-sm border-t border-gray-200">${eq}</div>
+                `;
+                for (let day = 1; day <= numDays; day++) {
+                    const dayDate = new Date(date.getFullYear(), date.getMonth(), day);
+                    const isoDate = dayDate.toISOString().split('T')[0];
+                    const isBooked = bookings.some(b => b.equipment === eq && b.date === isoDate);
+
+                    const bgColorClass = isBooked ? 'bg-red-500' : 'bg-green-500';
+                    const tooltipText = isBooked ? `${eq} is booked on ${isoDate}` : `${eq} is available on ${isoDate}`;
+
+                    rowHtml += `
+                        <div class="w-full h-8 flex items-center justify-center border-t border-r border-gray-200">
+                            <div class="w-5 h-5 rounded-full ${bgColorClass}" title="${tooltipText}"></div>
+                        </div>
+                    `;
+                }
+                summaryGridContainer.innerHTML += rowHtml;
+            });
+        };
+
+
+        /**
+         * Handles clicking on a calendar day to make or cancel a booking.
+         * @param {string} date The date string (YYYY-MM-DD).
+         */
+        window.handleCalendarClick = async (date) => {
+            currentCalendarDate = new Date(date);
+            renderCalendar(currentCalendarDate);
+
+            const selectedUser = document.getElementById('user-select').value;
+            const selectedEquipment = document.getElementById('equipment-list').querySelector('.bg-indigo-600')?.dataset.equipment;
+
+            if (!selectedUser) {
+                showMessage("Please select a user from the dropdown at the top first.", 3000);
+                return;
+            }
+
+            if (!selectedEquipment) {
+                showMessage("Please select an equipment item first.", 3000);
+                return;
+            }
+
+            if (!db) {
+                console.error("Database not initialized. Cannot save/delete booking.");
+                showMessage("Database not initialized. Cannot save/delete booking.", 5000);
+                return;
+            }
+
+            try {
+                // Check if a booking already exists for this equipment and date
+                const bookingsCollection = collection(db, `artifacts/${appId}/public/data/bookings`);
+                const q = query(bookingsCollection, where("equipment", "==", selectedEquipment), where("date", "==", date));
+                const querySnapshot = await getDocs(q);
+
+                if (!querySnapshot.empty) {
+                    // Booking exists, so delete it
+                    const docId = querySnapshot.docs[0].id;
+                    await deleteDoc(doc(db, `artifacts/${appId}/public/data/bookings`, docId));
+                    showMessage(`Booking for ${selectedEquipment} on ${date} cancelled.`);
+                } else {
+                    // No booking exists, so create one
+                    const lastBooking = getLastBookingInfo(selectedEquipment);
+                    const bookingData = {
+                        equipment: selectedEquipment,
+                        date: date,
+                        userName: selectedUser,
+                        location: lastBooking ? lastBooking.lastLocation : selectedUser, // Use the new location rule for new bookings
+                        bookedAt: Timestamp.now()
+                    };
+                    await addDoc(bookingsCollection, bookingData);
+                    showMessage(`Booking ${selectedEquipment} for ${selectedUser} on ${date}!`);
+                }
+            } catch (e) {
+                console.error("Error handling booking:", e);
+                showMessage("Error: Could not process booking request.", 5000);
+            }
+        };
+
+        /**
+         * Sets up a real-time listener for bookings.
+         */
+        const listenForBookings = () => {
+            if (!db) {
+                return;
+            }
+            const q = query(collection(db, `artifacts/${appId}/public/data/bookings`));
+            onSnapshot(q, (querySnapshot) => {
+                bookings = [];
+                querySnapshot.forEach((doc) => {
+                    // Store the document ID with the data for easy deletion/updates
+                    const data = doc.data();
+                    data.id = doc.id;
+                    bookings.push(data);
+                });
+                console.log("Bookings updated:", bookings);
+                renderEquipmentList(); // Re-render to reflect updated last booked info
+                renderCalendar(currentCalendarDate); // Re-render to reflect new bookings
+                renderSummaryGrid(currentCalendarDate); // Render the new summary grid
+            }, (error) => {
+                console.error("Error listening for bookings:", error);
+                showMessage("Error fetching real-time data.", 5000);
+            });
+        };
+
+        // Main entry point
+        window.onload = () => {
+            initFirebase();
+            renderUserList(); // Render the user list dropdown
+            renderUserLegend();
+            renderEquipmentList();
+            renderCalendar(currentCalendarDate);
+            renderSummaryGrid(currentCalendarDate); // Initial render of the new grid
+
+            document.getElementById('prev-month-btn').addEventListener('click', () => {
+                currentCalendarDate.setMonth(currentCalendarDate.getMonth() - 1);
+                renderCalendar(currentCalendarDate);
+                renderSummaryGrid(currentCalendarDate);
+            });
+
+            document.getElementById('next-month-btn').addEventListener('click', () => {
+                currentCalendarDate.setMonth(currentCalendarDate.getMonth() + 1);
+                renderCalendar(currentCalendarDate);
+                renderSummaryGrid(currentCalendarDate);
+            });
+        };
+    </script>
+</head>
+<body class="bg-gray-50 font-sans antialiased text-gray-900">
+    <div class="container mx-auto p-4 md:p-8 space-y-8">
+        <!-- Header -->
+        <header class="text-center">
+            <h1 class="4xl md:text-5xl font-extrabold text-indigo-700">NTi Booking System</h1>
+        </header>
+
+        <!-- Main Content Grid -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-8">
+            <!-- Equipment List Pane -->
+            <div class="bg-white p-6 rounded-2xl shadow-lg">
+                <h2 class="text-2xl font-bold mb-4 text-gray-700">Available Equipment</h2>
+                <div id="equipment-list" class="space-y-2"></div>
+            </div>
+
+            <!-- Calendar and User Controls Pane -->
+            <div class="bg-white p-6 rounded-2xl shadow-lg">
+                <!-- User Selection Dropdown -->
+                <div class="mb-4">
+                    <label for="user-select" class="block text-sm font-medium text-gray-700">Select User</label>
+                    <select id="user-select" class="mt-1 block w-full pl-3 pr-10 py-2 text-base border-gray-300 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm rounded-md shadow-sm">
+                        <!-- User options will be rendered here -->
+                    </select>
+                </div>
+
+                <!-- Color Legend -->
+                <div class="mt-4">
+                    <h3 class="text-lg font-bold text-gray-700 mb-2">Booking Legend</h3>
+                    <div id="user-legend" class="grid grid-cols-2 sm:grid-cols-3 gap-y-2 gap-x-4"></div>
+                </div>
+
+                <!-- Calendar Header with Navigation -->
+                <div class="flex items-center justify-between mt-4 mb-4">
+                    <button id="prev-month-btn" class="px-3 py-1 bg-gray-200 rounded-lg text-gray-700 hover:bg-gray-300 transition-colors duration-200">
+                        &lt; Prev
+                    </button>
+                    <h2 id="current-month-year" class="text-2xl font-bold text-gray-700"></h2>
+                    <button id="next-month-btn" class="px-3 py-1 bg-gray-200 rounded-lg text-gray-700 hover:bg-gray-300 transition-colors duration-200">
+                        Next &gt;
+                    </button>
+                </div>
+
+                <!-- Calendar Grid -->
+                <div id="calendar-grid" class="grid grid-cols-7 gap-2">
+                    <div id="day-names" class="grid grid-cols-7 col-span-7 gap-2"></div>
+                    <div id="days" class="grid grid-cols-7 col-span-7 gap-2"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Monthly Summary Grid (full width) -->
+        <div class="mt-8 overflow-x-auto">
+            <h3 class="text-lg font-bold text-gray-700 mb-4">Monthly Equipment Availability</h3>
+            <div class="flex flex-wrap items-center justify-around mb-4 space-x-4">
+                <div class="flex items-center space-x-2">
+                    <span class="w-4 h-4 rounded-full bg-green-500"></span>
+                    <span class="text-sm text-gray-700">Available</span>
+                </div>
+                <div class="flex items-center space-x-2">
+                    <span class="w-4 h-4 rounded-full bg-red-500"></span>
+                    <span class="text-sm text-gray-700">Booked</span>
+                </div>
+            </div>
+            <div id="summary-grid" class="grid w-full border-b border-l border-gray-200"></div>
+        </div>
+
+        <!-- Footer with User ID -->
+        <footer class="text-center text-gray-500 text-sm mt-8">
+            <p id="user-id"></p>
+        </footer>
+    </div>
+</body>
+</html>
